@@ -47,6 +47,7 @@ def compose_identity(
     preview_secret_routing: SecretRouting | None = None,
     preview_collections: tuple[PreviewCollection, ...] = (),
     postgres_identity_pool: Any = None,
+    postgres_identity_audit_pool: Any = None,
     postgres_control_pool: Any = None,
     hosted_db: Path | None = None,
     secrets_region: str | None = None,
@@ -80,6 +81,8 @@ def compose_identity(
         raise ValueError(
             "PostgreSQL control requires PostgreSQL identity and excludes legacy controls."
         )
+    if postgres_identity_audit_pool is not None and postgres_identity_pool is None:
+        raise ValueError("PostgreSQL identity audit requires PostgreSQL identity storage.")
     if postgres_identity_pool is not None:
         if identity_db is not None or postgres_case_pool is None:
             raise ValueError(
@@ -124,7 +127,7 @@ def compose_identity(
         raise ValueError("OIDC configuration is too large.")
     settings = OIDCSettings.model_validate_json(data)
     identities = (
-        PostgresIdentityRepository(postgres_identity_pool)
+        PostgresIdentityRepository(postgres_identity_pool, audit_pool=postgres_identity_audit_pool)
         if identity_db is None
         else SQLiteIdentityRepository(identity_db)
     )

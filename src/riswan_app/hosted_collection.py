@@ -11,6 +11,7 @@ from uuid import UUID
 
 from pydantic import TypeAdapter
 
+from riswan_ir.api.http import Application
 from riswan_ir.connectors.aws.authentication import service_client
 from riswan_ir.connectors.aws.cloudtrail import CloudTrailHistory
 from riswan_ir.connectors.aws.requests import RequestBudget
@@ -20,6 +21,7 @@ from riswan_ir.models import CloudTrailRecord, InvestigationRequest
 from riswan_ir.models.collection import CollectionRequest
 from riswan_ir.models.connector import ConnectorConfig
 from riswan_ir.storage.sqlite import Store
+from riswan_platform.authorization import Permission
 from riswan_platform.authorization.enforcement import AccessDenied
 from riswan_platform.core.context import bind_context
 from riswan_platform.identity.models import ProviderUnavailable as IdentityUnavailable
@@ -38,7 +40,7 @@ from riswan_security_data.provenance import CollectionContext
 
 from .collection_registration import CollectionRegistration
 from .credential_broker import AWSSTS, AWSRoleOperation
-from .postgres_collections import PostgresCollections
+from .postgres_collections import PostgresCollections, ReceiptQuery
 from .registered_credentials import CredentialRegistration, RegisteredCredentialBroker
 from .secrets import Secrets
 
@@ -193,21 +195,63 @@ class PostgresCollectionAPI(CollectionAPI):
             self._entries[entry.integration_id] = (item, binding, request)
 
     def route(self, env, principal: VerifiedPrincipal, request_id: str):
+        lifecycle = re.fullmatch(r"/v1/integrations/([a-f0-9-]{36})/lifecycle", env["PATH_INFO"])
+        if lifecycle and env["REQUEST_METHOD"] == "POST":
+            if env.get("QUERY_STRING"):
+                raise ValueError("Invalid lifecycle request.")
+            return self._lifecycle(UUID(lifecycle[1]), env, principal, request_id)
         if env.get("CONTENT_LENGTH") not in (None, "", "0") or env.get("QUERY_STRING"):
             raise AccessDenied
         return super().route(env, principal, request_id)
 
-    def _execute(self, integration_id: UUID) -> None:
-        from psycopg import Error
-        from psycopg_pool import PoolClosed, PoolTimeout
+    def _lifecycle(self, integration_id: UUID, env, principal: VerifiedPrincipal, request_id: str):
+        configured = self._entries.get(integration_id)
+        if configured is None:
+            raise AccessDenied
+        entry = configured[0].registration
+        tenancy = self.service.tenancy
+        with self.service.repository.transaction():
+            organization = tenancy.organization_id(entry.tenant_id)
+            tenancy._admin(
+                principal, organization, request_id, permission=Permission.INTEGRATIONS_MANAGE
+            )
+            context = tenancy.context_for(principal, entry.tenant_id, "ir", request_id)
+            if context is None:
+                raise AccessDenied
+            data = Application.body(env)
+            if (
+                not isinstance(data, dict)
+                or set(data) != {"enabled", "reason"}
+                or type(data["enabled"]) is not bool
+                or data["reason"] not in ("operator_request", "maintenance")
+            ):
+                raise ValueError("Invalid lifecycle request.")
+            with self.service.repository._connection() as db:
+                db.execute(
+                    """SELECT set_config('riswan.audit_request', ?, true),
+                              set_config('riswan.audit_correlation', ?, true)""",
+                    (context.request_id, context.correlation_id),
+                )
+                changed = db.execute(
+                    "SELECT riswan_control.change_collection_enablement(?, ?, ?)",
+                    (integration_id, data["enabled"], data["reason"]),
+                ).fetchone()[0]
+            if not changed:
+                raise AccessDenied
+        return 204, None
 
+    def receipt_history(self, integration_id: UUID, query: ReceiptQuery):
+        entry, broker = self._broker(integration_id, lambda _: None)
+        with broker.publication(integration_id, "collect"):
+            return self._repository.receipt_history(entry, query)
+
+    def _broker(self, integration_id: UUID, capture):
         configured = self._entries.get(integration_id)
         if configured is None:
             raise AccessDenied
         item, binding, request = configured
         entry = item.registration
-        captured: list[Any] = []
-        provider = AWSRoleOperation(request, entry.connector, item.provider, captured.append)
+        provider = AWSRoleOperation(request, entry.connector, item.provider, capture)
         registry: Registry[CredentialProvider] = Registry(
             [Entry(binding, provider)], environment="development"
         )
@@ -218,7 +262,16 @@ class PostgresCollectionAPI(CollectionAPI):
             entry.membership_joined.astimezone(UTC).isoformat(),
             request,
         )
-        broker = RegisteredCredentialBroker(self.service, registry, {integration_id: registration})
+        return entry, RegisteredCredentialBroker(
+            self.service, registry, {integration_id: registration}
+        )
+
+    def _execute(self, integration_id: UUID) -> None:
+        from psycopg import Error
+        from psycopg_pool import PoolClosed, PoolTimeout
+
+        captured: list[Any] = []
+        entry, broker = self._broker(integration_id, captured.append)
         expected: datetime | None = None
         window: CollectionRequest | None = None
         try:
