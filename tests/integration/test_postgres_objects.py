@@ -3117,3 +3117,42 @@ def test_postgres_identity_audit_history_is_current_session_scoped(
             ).fetchone()[0][0]
             assert plan["Plan"]["Actual Rows"] == 25
             record_property("identity_audit_history_query_plan", json.dumps(plan))
+
+
+def test_hosted_audit_dispatch_denies_unavailable_surfaces_and_redacts_faults(
+    hosted_postgres, monkeypatch, caplog
+):
+    from riswan_platform.identity.models import ProviderUnavailable
+
+    app, send, _, _, tenant_id, _ = hosted_postgres
+    assert send("/v1/secrets", tenant=tenant_id)[0] == 404
+    assert send(f"/v1/integrations/{uuid4()}/lifecycle", tenant=tenant_id)[0] == 404
+    assert send("/v1/organizations/invalid/audit")[0] == 404
+    assert send("/v1/organizations/" + "-" * 36 + "/audit")[0] == 404
+
+    _, organizations = send("/v1/organizations")
+    path = next(
+        f"/v1/organizations/{org['id']}/audit"
+        for org in organizations
+        if org["tenant_id"] == tenant_id
+    )
+
+    def unexpected(*args, **kwargs):
+        raise RuntimeError("synthetic-sensitive-diagnostic")
+
+    tenancy = app._authenticated_routes.tenancy
+    with monkeypatch.context() as fault:
+        fault.setattr(tenancy, "_admin", unexpected)
+        status, body = send(path)
+        assert status == 500 and body == {"error": "Internal server error."}
+        assert "synthetic-sensitive-diagnostic" not in caplog.text
+
+    def unavailable(*args, **kwargs):
+        raise ProviderUnavailable("synthetic-denial-sink-details")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(tenancy, "record_denial", unavailable)
+        status, body = send(path, query="before=invalid")
+        assert status == 404 and body == {"error": "Resource not found."}
+        assert "synthetic-denial-sink-details" not in caplog.text
+    assert send(path)[0] == 200
