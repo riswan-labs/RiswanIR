@@ -205,9 +205,6 @@ class PostgresCollectionAPI(CollectionAPI):
         return super().route(env, principal, request_id)
 
     def _lifecycle(self, integration_id: UUID, env, principal: VerifiedPrincipal, request_id: str):
-        from psycopg import Error
-        from psycopg_pool import PoolClosed, PoolTimeout
-
         configured = self._entries.get(integration_id)
         if configured is None:
             raise AccessDenied
@@ -229,13 +226,16 @@ class PostgresCollectionAPI(CollectionAPI):
                 or data["reason"] not in ("operator_request", "maintenance")
             ):
                 raise ValueError("Invalid lifecycle request.")
-            try:
-                with bind_context(context):
-                    changed = self._repository.change_enablement(
-                        integration_id, data["enabled"], data["reason"]
-                    )
-            except (Error, PoolClosed, PoolTimeout) as exc:
-                raise IdentityUnavailable("Integration storage unavailable.") from exc
+            with self.service.repository._connection() as db:
+                db.execute(
+                    """SELECT set_config('riswan.audit_request', ?, true),
+                              set_config('riswan.audit_correlation', ?, true)""",
+                    (context.request_id, context.correlation_id),
+                )
+                changed = db.execute(
+                    "SELECT riswan_control.change_collection_enablement(?, ?, ?)",
+                    (integration_id, data["enabled"], data["reason"]),
+                ).fetchone()[0]
             if not changed:
                 raise AccessDenied
         return 204, None

@@ -2699,6 +2699,11 @@ def test_authenticated_postgres_collection_handoff(
                 db.execute("UPDATE riswan_data.collection_integrations SET enabled=false")
             with pytest.raises(psycopg.errors.InsufficientPrivilege), db.transaction():
                 db.execute("SELECT * FROM riswan_data.collection_lifecycle_audit")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                db.execute(
+                    "SELECT riswan_control.change_collection_enablement(%s, false, 'maintenance')",
+                    (entry.integration_id,),
+                )
         lifecycle = f"/v1/integrations/{entry.integration_id}/lifecycle"
 
         def change(enabled, cookie=alice):

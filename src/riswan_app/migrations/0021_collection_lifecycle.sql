@@ -35,22 +35,24 @@ CREATE POLICY collection_lifecycle_audit_insert ON riswan_data.collection_lifecy
         AND request_id = current_setting('riswan.audit_request', true)
         AND correlation_id = current_setting('riswan.audit_correlation', true)
     );
-CREATE FUNCTION riswan_data.change_collection_enablement(target uuid, desired boolean, reason_code text)
+CREATE FUNCTION riswan_control.change_collection_enablement(target uuid, desired boolean, reason_code text)
 RETURNS boolean LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$
 DECLARE
-    tenant uuid := NULLIF(current_setting('riswan.tenant_id', true), '')::uuid;
-    product text := current_setting('riswan.product_id', true);
-    actor uuid := NULLIF(current_setting('riswan.audit_actor', true), '')::uuid;
+    tenant uuid := NULLIF(current_setting('riswan.control_tenant', true), '')::uuid;
+    product constant text := 'ir';
+    actor uuid := NULLIF(current_setting('riswan.control_actor', true), '')::uuid;
     request text := NULLIF(current_setting('riswan.audit_request', true), '');
     correlation text := NULLIF(current_setting('riswan.audit_correlation', true), '');
     previous boolean;
 BEGIN
-    IF tenant IS NULL OR product IS DISTINCT FROM 'ir' OR actor IS NULL
+    IF tenant IS NULL OR actor IS NULL
        OR request IS NULL OR correlation IS NULL OR desired IS NULL
-       OR current_setting('riswan.audit_actor_type', true) IS DISTINCT FROM 'human'
        OR reason_code IS NULL OR reason_code NOT IN ('operator_request', 'maintenance') THEN
         RAISE insufficient_privilege;
     END IF;
+    PERFORM set_config('riswan.tenant_id', tenant::text, true);
+    PERFORM set_config('riswan.product_id', product, true);
+    PERFORM set_config('riswan.audit_actor', actor::text, true);
     PERFORM set_config('riswan.lifecycle_integration', target::text, true);
     PERFORM pg_advisory_xact_lock(hashtextextended(target::text, 796016));
     SELECT i.enabled INTO previous FROM riswan_data.collection_integrations i
@@ -68,5 +70,5 @@ BEGIN
     RETURN true;
 END;
 $fn$;
-REVOKE ALL ON FUNCTION riswan_data.change_collection_enablement(uuid, boolean, text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION riswan_data.change_collection_enablement(uuid, boolean, text) TO riswan_runtime;
+REVOKE ALL ON FUNCTION riswan_control.change_collection_enablement(uuid, boolean, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION riswan_control.change_collection_enablement(uuid, boolean, text) TO riswan_control_runtime;
