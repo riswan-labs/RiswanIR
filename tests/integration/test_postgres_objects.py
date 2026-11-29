@@ -25,6 +25,7 @@ def postgres_pool():
         admin.execute("CREATE ROLE riswan_migration LOGIN NOSUPERUSER NOBYPASSRLS")
         admin.execute("CREATE ROLE riswan_runtime LOGIN NOSUPERUSER NOBYPASSRLS")
         admin.execute("CREATE ROLE riswan_identity_runtime LOGIN NOSUPERUSER NOBYPASSRLS")
+        admin.execute("CREATE ROLE riswan_identity_audit_runtime LOGIN NOSUPERUSER NOBYPASSRLS")
         admin.execute("CREATE ROLE riswan_control_runtime LOGIN NOSUPERUSER NOBYPASSRLS")
         admin.execute("GRANT CREATE ON DATABASE riswan TO riswan_migration")
     from riswan_app import postgres_scope
@@ -37,7 +38,7 @@ def postgres_pool():
         migrate(owner)
         assert owner.execute(
             "SELECT version FROM riswan_data.schema_migrations ORDER BY version"
-        ).fetchall() == [(version,) for version in range(1, 21)]
+        ).fetchall() == [(version,) for version in range(1, 22)]
     with pool_module.ConnectionPool(
         connection + " user=riswan_runtime",
         min_size=1,
@@ -1065,8 +1066,8 @@ def test_postgres_identity_runtime_privileges(postgres_pool, postgres_identity_p
     with pytest.raises(ProtectionDenied):
         PostgresIdentityRepository(postgres_pool)
     with postgres_identity_pool.connection() as db:
-        assert db.execute("SELECT * FROM riswan_auth.authentication_events").fetchall() == []
         for statement in (
+            "SELECT * FROM riswan_auth.authentication_events",
             "SELECT * FROM riswan_data.investigations",
             "DELETE FROM riswan_auth.authentication_events",
             "UPDATE riswan_auth.identity_provider_links SET identity_id = 'replacement'",
@@ -2646,6 +2647,67 @@ def test_authenticated_postgres_collection_handoff(
         app = compose()
         assert request(authorization="Bearer test-workload-token", tenant=tenant)[0] == 204
         assert len(send("/v1/investigations", tenant=tenant)[1]) == 1
+        from riswan_app.postgres_collections import ReceiptQuery
+
+        with (
+            bind_principal(worker),
+            bind_context(
+                PlatformContext(UUID(tenant), workload, "service", "ir", "receipt", "receipt")
+            ),
+        ):
+            receipts, _ = collection.receipt_history(
+                entry.integration_id,
+                ReceiptQuery(outcome="success", request_id=request_id, correlation_id=correlation),
+            )
+            assert len(receipts) == 1 and receipts[0]["received"] == 1
+            assert credential_canary not in str(receipts)
+        lifecycle = f"/v1/integrations/{entry.integration_id}/lifecycle"
+
+        def change(enabled, cookie=alice):
+            return call(
+                app,
+                lifecycle,
+                "POST",
+                cookie=cookie,
+                origin="https://app.example",
+                payload={"enabled": enabled, "reason": "maintenance"},
+            )[0]
+
+        assert change(False, bob) == 404
+        with psycopg.connect(
+            "host=127.0.0.1 dbname=riswan user=postgres", autocommit=True
+        ) as admin:
+            admin.execute(
+                """ALTER TABLE riswan_data.collection_lifecycle_audit
+                ADD CONSTRAINT fixture_audit_failure CHECK (enabled) NOT VALID"""
+            )
+            try:
+                assert change(False) == 503
+                assert admin.execute(
+                    "SELECT enabled FROM riswan_data.collection_integrations WHERE integration_id=%s",
+                    (entry.integration_id,),
+                ).fetchone() == (True,)
+            finally:
+                admin.execute(
+                    """ALTER TABLE riswan_data.collection_lifecycle_audit
+                    DROP CONSTRAINT fixture_audit_failure"""
+                )
+            assert change(False) == change(False) == 204
+            assert request(authorization="Bearer test-workload-token", tenant=tenant)[0] == 404
+            assert change(True) == 204
+            events = admin.execute(
+                """SELECT actor_id, enabled, reason, request_id, correlation_id
+                FROM riswan_data.collection_lifecycle_audit WHERE tenant_id = %s AND integration_id = %s
+                ORDER BY occurred_at""",
+                (UUID(tenant), entry.integration_id),
+            ).fetchall()
+            assert [(actor, enabled, reason) for actor, enabled, reason, _, _ in events] == [
+                (owner.identity.identity_id, False, "maintenance"),
+                (owner.identity.identity_id, True, "maintenance"),
+            ]
+            assert all(
+                request and request == correlation for _, _, _, request, correlation in events
+            )
     if outcome == "ambiguous":
         app = compose()
         assert request(authorization="Bearer test-workload-token", tenant=tenant)[0] == 204
@@ -2895,3 +2957,45 @@ def test_postgres_object_adapter_rejects_privileged_runtime(postgres_pool):
     with ConnectionPool("host=127.0.0.1 port=5432 dbname=riswan user=postgres", open=False) as pool:
         with pytest.raises(ProtectionDenied, match="Invalid runtime database role or policy"):
             PostgresObjects(pool)
+
+
+def test_postgres_identity_audit_history_is_current_session_scoped(
+    hosted_postgres, postgres_identity_pool
+):
+    from psycopg_pool import ConnectionPool
+
+    from riswan_app.postgres_identity import PostgresIdentityRepository
+    from riswan_platform.authorization.enforcement import AccessDenied
+    from riswan_platform.identity.principal import bind_principal
+    from tests.integration.test_identity_runtime import call
+
+    app, _, alice, bob, _, _ = hosted_postgres
+    alice_principal = app.service.authenticate("alice-history", cookie=alice.split("=", 1)[1])
+    bob_principal = app.service.authenticate("bob-history", cookie=bob.split("=", 1)[1])
+    for principal, request in ((alice_principal, "alice-marker"), (bob_principal, "bob-marker")):
+        app.service.repository.audit(app.service._event("fixture_history", request, principal))
+    with ConnectionPool(
+        "host=127.0.0.1 port=5432 dbname=riswan user=riswan_identity_audit_runtime",
+        min_size=1,
+        max_size=1,
+        open=False,
+    ) as audit_pool:
+        repo = PostgresIdentityRepository(postgres_identity_pool, audit_pool=audit_pool)
+        with bind_principal(alice_principal):
+            history, cursor = repo.authentication_history(limit=1)
+            assert cursor and history[0]["request_id"] == "alice-marker"
+            earlier, _ = repo.authentication_history(before=cursor)
+            assert earlier and all(row["request_id"] != "bob-marker" for row in history + earlier)
+            assert alice.split("=", 1)[1] not in json.dumps(history + earlier)
+        with bind_principal(bob_principal), pytest.raises(AccessDenied):
+            repo.authentication_history(before=cursor)
+        assert (
+            call(app, "/v1/auth/logout", "POST", cookie=alice, origin="https://app.example")[0]
+            == 204
+        )
+        with bind_principal(alice_principal), pytest.raises(AccessDenied):
+            repo.authentication_history(before=cursor)
+        with audit_pool.connection() as db:
+            assert (
+                db.execute("SELECT ordinal FROM riswan_auth.authentication_events").fetchall() == []
+            )

@@ -27,6 +27,7 @@ TABLES = (
     "collection_observations",
     "collection_runs",
     "collection_registration_audit",
+    "collection_lifecycle_audit",
 )
 
 
@@ -69,6 +70,15 @@ class PostgresCollections:
                 entry.connector.scope,
             )
             yield db, context, scope
+
+    def change_enablement(self, integration_id: UUID, enabled: bool, reason: str) -> bool:
+        with self._scope.transaction() as (db, _):
+            return bool(
+                db.execute(
+                    "SELECT riswan_data.change_collection_enablement(%s, %s, %s)",
+                    (integration_id, enabled, reason),
+                ).fetchone()[0]
+            )
 
     def receipt_history(
         self, entry: CollectionRegistration, query: ReceiptQuery

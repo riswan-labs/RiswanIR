@@ -30,6 +30,7 @@ MIGRATIONS = (
     "0018_protected_object_audit.sql",
     "0019_collection_registration_audit.sql",
     "0020_identity_audit_history.sql",
+    "0021_collection_lifecycle.sql",
 )
 
 
@@ -89,7 +90,7 @@ class ScopedPostgres:
         context = require_context()
         with self._pool.connection() as db, db.transaction():
             db.execute(
-                "SELECT set_config('riswan.tenant_id', %s, true), set_config('riswan.product_id', %s, true), set_config('riswan.collection_integration', '', true), set_config('riswan.collection_workload', '', true), set_config('riswan.audit_request', %s, true), set_config('riswan.audit_correlation', %s, true), set_config('riswan.audit_actor', %s, true), set_config('riswan.audit_actor_type', %s, true)",
+                "SELECT set_config('riswan.tenant_id', %s, true), set_config('riswan.product_id', %s, true), set_config('riswan.collection_integration', '', true), set_config('riswan.collection_workload', '', true), set_config('riswan.audit_request', %s, true), set_config('riswan.audit_correlation', %s, true), set_config('riswan.audit_actor', %s, true), set_config('riswan.audit_actor_type', %s, true), set_config('riswan.lifecycle_integration', '', true)",
                 (
                     str(context.tenant_id),
                     context.product_id,
