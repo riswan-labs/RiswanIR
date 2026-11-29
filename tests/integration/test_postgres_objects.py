@@ -1981,7 +1981,11 @@ def test_postgres_collection_checkpoint_and_evidence_commit_together(
     from unittest.mock import Mock
 
     from riswan_app.hosted_collection import CollectionRegistration
-    from riswan_app.postgres_collections import PostgresCollections
+    from riswan_app.postgres_collections import (
+        RECEIPT_HISTORY_SQL,
+        PostgresCollections,
+        ReceiptQuery,
+    )
     from riswan_ir.connectors.base import CollectedBatch, CollectionFailure
     from riswan_ir.models.collection import CollectionRequest
 
@@ -2113,6 +2117,16 @@ def test_postgres_collection_checkpoint_and_evidence_commit_together(
         results = list(workers.map(lambda _: concurrent(), range(2)))
     assert 0 in results and "stale_checkpoint" in results
 
+    from riswan_platform.authorization.enforcement import AccessDenied
+
+    with bind_context(context):
+        page, cursor = collection.receipt_history(entry, ReceiptQuery(limit=1))
+        assert len(page) == 1 and cursor is not None
+        earlier, _ = collection.receipt_history(entry, ReceiptQuery(before=cursor))
+        assert earlier and all(item["run_id"] != page[0]["run_id"] for item in earlier)
+        with pytest.raises(AccessDenied):
+            collection.receipt_history(entry, ReceiptQuery(before=cursor, outcome="success"))
+
     with bind_context(context), collection._transaction(entry) as (db, _, scope):
         with db.transaction(force_rollback=True):
             db.execute(
@@ -2153,6 +2167,29 @@ def test_postgres_collection_checkpoint_and_evidence_commit_together(
                     """SELECT watermark,healthy FROM riswan_data.collection_progress
                     WHERE (tenant_id,product_id,integration_id,source_scope)=(%s,%s,%s,%s)""",
                     scope,
+                ),
+                (
+                    "collection_receipt_filtered_history",
+                    RECEIPT_HISTORY_SQL,
+                    (
+                        *scope,
+                        workload,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        "success",
+                        "success",
+                        context.request_id,
+                        context.request_id,
+                        context.correlation_id,
+                        context.correlation_id,
+                        None,
+                        None,
+                        25,
+                    ),
                 ),
                 (
                     "collection_history",
@@ -2685,9 +2722,9 @@ def test_authenticated_postgres_collection_handoff(
             assert credential_canary not in str(receipts)
             with monkeypatch.context() as failure:
                 failure.setattr(postgres_pool, "connection", offline)
-                from psycopg_pool import PoolClosed
+                from riswan_platform.identity.models import ProviderUnavailable
 
-                with pytest.raises(PoolClosed):
+                with pytest.raises(ProviderUnavailable):
                     collection.receipt_history(entry.integration_id, ReceiptQuery())
             repeated, _ = collection.receipt_history(
                 entry.integration_id,
@@ -3015,12 +3052,14 @@ def test_postgres_object_adapter_rejects_privileged_runtime(postgres_pool):
 
 
 def test_postgres_identity_audit_history_is_current_session_scoped(
-    hosted_postgres, postgres_identity_pool
+    hosted_postgres, postgres_identity_pool, record_property
 ):
+    import psycopg
     from psycopg_pool import ConnectionPool
 
     from riswan_app.postgres_identity import PostgresIdentityRepository
     from riswan_platform.authorization.enforcement import AccessDenied
+    from riswan_platform.identity.models import AuthenticationError
     from riswan_platform.identity.principal import bind_principal
     from tests.integration.test_identity_runtime import call
 
@@ -3036,6 +3075,8 @@ def test_postgres_identity_audit_history_is_current_session_scoped(
         open=False,
     ) as audit_pool:
         repo = PostgresIdentityRepository(postgres_identity_pool, audit_pool=audit_pool)
+        with pytest.raises(AuthenticationError):
+            repo.authentication_history()
         with bind_principal(alice_principal):
             history, cursor = repo.authentication_history(limit=1)
             assert cursor and history[0]["request_id"] == "alice-marker"
@@ -3054,3 +3095,25 @@ def test_postgres_identity_audit_history_is_current_session_scoped(
             assert (
                 db.execute("SELECT ordinal FROM riswan_auth.authentication_events").fetchall() == []
             )
+
+    actor = str(alice_principal.identity.identity_id)
+    with psycopg.connect("host=127.0.0.1 dbname=riswan user=postgres") as admin:
+        with admin.transaction(force_rollback=True):
+            admin.execute(
+                """INSERT INTO riswan_auth.authentication_events
+                (event_type, actor_id, identity_type, method, mfa, request_id, outcome, occurred)
+                SELECT 'fixture_history', %s, 'human', 'session', 1, 'plan-fixture', 'success', 1
+                FROM generate_series(1, 256)""",
+                (actor,),
+            )
+            admin.execute("SET LOCAL ROLE riswan_identity_audit_runtime")
+            admin.execute("SELECT set_config('riswan.identity_audit_actor', %s, true)", (actor,))
+            plan = admin.execute(
+                """EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+                SELECT ordinal, event_type, identity_type, method, mfa, request_id, outcome, occurred
+                FROM riswan_auth.authentication_events WHERE actor_id = %s
+                ORDER BY ordinal DESC LIMIT 25""",
+                (actor,),
+            ).fetchone()[0][0]
+            assert plan["Plan"]["Actual Rows"] == 25
+            record_property("identity_audit_history_query_plan", json.dumps(plan))

@@ -31,6 +31,26 @@ TABLES = (
 )
 
 
+RECEIPT_HISTORY_SQL = """WITH scoped AS (
+    SELECT run_id, start_at, end_at, completed_at, received, persisted,
+           failure_code, request_id, correlation_id
+    FROM riswan_data.collection_runs
+    WHERE (tenant_id, product_id, integration_id, source_scope) = (%s,%s,%s,%s)
+    AND actor_id = %s
+    AND (%s::uuid IS NULL OR run_id = %s)
+    AND (%s::timestamptz IS NULL OR completed_at >= %s)
+    AND (%s::timestamptz IS NULL OR completed_at < %s)
+    AND (%s::text IS NULL OR coalesce(failure_code, 'success') = %s)
+    AND (%s::text IS NULL OR request_id = %s)
+    AND (%s::text IS NULL OR correlation_id = %s)
+)
+SELECT * FROM scoped
+WHERE (%s::uuid IS NULL OR (completed_at, run_id) < (
+    SELECT completed_at, run_id FROM scoped WHERE run_id = %s
+))
+ORDER BY completed_at DESC, run_id DESC LIMIT %s"""
+
+
 @dataclass(frozen=True, slots=True)
 class ReceiptQuery:
     before: str | None = None
@@ -104,24 +124,7 @@ class PostgresCollections:
             )
             before = read_cursor(query.before, cursor_scope) if query.before is not None else None
             rows = db.execute(
-                """WITH scoped AS (
-                    SELECT run_id, start_at, end_at, completed_at, received, persisted,
-                           failure_code, request_id, correlation_id
-                    FROM riswan_data.collection_runs
-                    WHERE (tenant_id, product_id, integration_id, source_scope) = (%s,%s,%s,%s)
-                    AND actor_id = %s
-                    AND (%s::uuid IS NULL OR run_id = %s)
-                    AND (%s::timestamptz IS NULL OR completed_at >= %s)
-                    AND (%s::timestamptz IS NULL OR completed_at < %s)
-                    AND (%s::text IS NULL OR coalesce(failure_code, 'success') = %s)
-                    AND (%s::text IS NULL OR request_id = %s)
-                    AND (%s::text IS NULL OR correlation_id = %s)
-                )
-                SELECT * FROM scoped
-                WHERE (%s::uuid IS NULL OR (completed_at, run_id) < (
-                    SELECT completed_at, run_id FROM scoped WHERE run_id = %s
-                ))
-                ORDER BY completed_at DESC, run_id DESC LIMIT %s""",
+                RECEIPT_HISTORY_SQL,
                 (
                     *scope,
                     context.actor_id,
