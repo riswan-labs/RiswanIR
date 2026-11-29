@@ -29,6 +29,7 @@ MIGRATIONS = (
     "0017_audit_integration.sql",
     "0018_protected_object_audit.sql",
     "0019_collection_registration_audit.sql",
+    "0020_identity_audit_history.sql",
 )
 
 

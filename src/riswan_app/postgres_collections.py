@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from time import monotonic
 from uuid import UUID, uuid4
@@ -15,6 +16,7 @@ from riswan_ir.models.collection import CollectionRequest
 from riswan_security_data.integrity import canonical_json, sha256
 from riswan_security_data.provenance import CollectionContext
 
+from .audit_cursor import issue_cursor, read_cursor
 from .collection_registration import CollectionRegistration
 from .postgres_cases import PostgresCases
 from .postgres_scope import ScopedPostgres
@@ -26,6 +28,18 @@ TABLES = (
     "collection_runs",
     "collection_registration_audit",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class ReceiptQuery:
+    before: str | None = None
+    limit: int = 25
+    run_id: UUID | None = None
+    start: datetime | None = None
+    end: datetime | None = None
+    outcome: str | None = None
+    request_id: str | None = None
+    correlation_id: str | None = None
 
 
 class PostgresCollections:
@@ -55,6 +69,82 @@ class PostgresCollections:
                 entry.connector.scope,
             )
             yield db, context, scope
+
+    def receipt_history(
+        self, entry: CollectionRegistration, query: ReceiptQuery
+    ) -> tuple[list[dict[str, object]], str | None]:
+        if not 1 <= query.limit <= 100:
+            raise ValueError("Invalid receipt limit.")
+        if any(
+            value is not None and value.utcoffset() is None for value in (query.start, query.end)
+        ):
+            raise ValueError("Receipt time requires a UTC offset.")
+        if query.start is not None and query.end is not None and query.start >= query.end:
+            raise ValueError("Invalid receipt time range.")
+        if query.outcome not in (None, "success", "provider_failure", "storage_failure"):
+            raise ValueError("Invalid receipt outcome.")
+        with self._transaction(entry) as (db, context, scope):
+            self._verify_registration(db, scope, entry)
+            filters = (
+                str(query.run_id) if query.run_id else None,
+                query.start,
+                query.end,
+                query.outcome,
+                query.request_id,
+                query.correlation_id,
+            )
+            cursor_scope = (
+                "collection-receipt",
+                *(str(value) for value in scope),
+                context.actor_id,
+                "collection-publication",
+                "completed_at,run_id:desc",
+                *filters,
+            )
+            before = read_cursor(query.before, cursor_scope) if query.before is not None else None
+            rows = db.execute(
+                """WITH scoped AS (
+                    SELECT run_id, start_at, end_at, completed_at, received, persisted,
+                           failure_code, request_id, correlation_id
+                    FROM riswan_data.collection_runs
+                    WHERE (tenant_id, product_id, integration_id, source_scope) = (%s,%s,%s,%s)
+                    AND actor_id = %s
+                    AND (%s::uuid IS NULL OR run_id = %s)
+                    AND (%s::timestamptz IS NULL OR completed_at >= %s)
+                    AND (%s::timestamptz IS NULL OR completed_at < %s)
+                    AND (%s::text IS NULL OR coalesce(failure_code, 'success') = %s)
+                    AND (%s::text IS NULL OR request_id = %s)
+                    AND (%s::text IS NULL OR correlation_id = %s)
+                )
+                SELECT * FROM scoped
+                WHERE (%s::uuid IS NULL OR (completed_at, run_id) < (
+                    SELECT completed_at, run_id FROM scoped WHERE run_id = %s
+                ))
+                ORDER BY completed_at DESC, run_id DESC LIMIT %s""",
+                (
+                    *scope,
+                    context.actor_id,
+                    *(value for item in filters for value in (item, item)),
+                    before,
+                    before,
+                    query.limit + 1,
+                ),
+            ).fetchall()
+        fields = (
+            "run_id",
+            "start_at",
+            "end_at",
+            "completed_at",
+            "received",
+            "persisted",
+            "failure_code",
+            "request_id",
+            "correlation_id",
+        )
+        page = [dict(zip(fields, row, strict=True)) for row in rows[: query.limit]]
+        return page, issue_cursor(rows[query.limit - 1][0], cursor_scope) if len(
+            rows
+        ) > query.limit else None
 
     def register(self, entry: CollectionRegistration) -> datetime | None:
         with self._transaction(entry) as (db, _, scope):

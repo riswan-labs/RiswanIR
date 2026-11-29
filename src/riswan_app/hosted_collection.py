@@ -38,7 +38,7 @@ from riswan_security_data.provenance import CollectionContext
 
 from .collection_registration import CollectionRegistration
 from .credential_broker import AWSSTS, AWSRoleOperation
-from .postgres_collections import PostgresCollections
+from .postgres_collections import PostgresCollections, ReceiptQuery
 from .registered_credentials import CredentialRegistration, RegisteredCredentialBroker
 from .secrets import Secrets
 
@@ -197,17 +197,18 @@ class PostgresCollectionAPI(CollectionAPI):
             raise AccessDenied
         return super().route(env, principal, request_id)
 
-    def _execute(self, integration_id: UUID) -> None:
-        from psycopg import Error
-        from psycopg_pool import PoolClosed, PoolTimeout
+    def receipt_history(self, integration_id: UUID, query: ReceiptQuery):
+        entry, broker = self._broker(integration_id, lambda _: None)
+        with broker.publication(integration_id, "collect"):
+            return self._repository.receipt_history(entry, query)
 
+    def _broker(self, integration_id: UUID, capture):
         configured = self._entries.get(integration_id)
         if configured is None:
             raise AccessDenied
         item, binding, request = configured
         entry = item.registration
-        captured: list[Any] = []
-        provider = AWSRoleOperation(request, entry.connector, item.provider, captured.append)
+        provider = AWSRoleOperation(request, entry.connector, item.provider, capture)
         registry: Registry[CredentialProvider] = Registry(
             [Entry(binding, provider)], environment="development"
         )
@@ -218,7 +219,16 @@ class PostgresCollectionAPI(CollectionAPI):
             entry.membership_joined.astimezone(UTC).isoformat(),
             request,
         )
-        broker = RegisteredCredentialBroker(self.service, registry, {integration_id: registration})
+        return entry, RegisteredCredentialBroker(
+            self.service, registry, {integration_id: registration}
+        )
+
+    def _execute(self, integration_id: UUID) -> None:
+        from psycopg import Error
+        from psycopg_pool import PoolClosed, PoolTimeout
+
+        captured: list[Any] = []
+        entry, broker = self._broker(integration_id, captured.append)
         expected: datetime | None = None
         window: CollectionRequest | None = None
         try:

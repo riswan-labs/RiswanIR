@@ -10,13 +10,14 @@ from riswan_platform.authorization import Permission
 from riswan_platform.authorization.enforcement import AccessDenied
 from riswan_platform.secrets import SecretAccessEvent
 
+from .audit_cursor import issue_cursor, read_cursor
 from .secrets import Secrets
 from .tenancy import Tenancy
 
 
 @dataclass(frozen=True, slots=True)
 class TenantAuditQuery:
-    before: UUID | None = None
+    before: str | None = None
     limit: int = 25
     request_id: str | None = None
     actor_id: UUID | None = None
@@ -57,7 +58,7 @@ class TenantAuditQuery:
         if start is not None and end is not None and start >= end:
             raise ValueError("Invalid audit time range.")
         return cls(
-            before=UUID(options["before"]) if "before" in options else None,
+            before=options.get("before"),
             limit=limit,
             request_id=options.get("request_id"),
             actor_id=UUID(options["actor_id"]) if "actor_id" in options else None,
@@ -89,7 +90,7 @@ def tenant_timeline(
     if repo.initializes_sqlite_schema:
         raise AccessDenied
     with repo.transaction():
-        org, _ = tenancy._admin(
+        org, actor = tenancy._admin(
             principal, organization, request_id, permission=Permission.AUDIT_READ
         )
         tenant = str(org.tenant_id)
@@ -103,6 +104,16 @@ def tenant_timeline(
                 query.start,
                 query.end,
             )
+            scope = (
+                "tenant-audit",
+                "platform",
+                tenant,
+                str(organization),
+                str(actor),
+                "AUDIT_READ",
+                "occurred_at,id:desc",
+                *filters,
+            )
             args = (tenant, *(value for item in filters for value in (item, item)))
             cursor = None
             if query.before is not None:
@@ -115,7 +126,7 @@ def tenant_timeline(
                     AND (?::text IS NULL OR target = ?)
                     AND (?::timestamptz IS NULL OR occurred_at::timestamptz >= ?)
                     AND (?::timestamptz IS NULL OR occurred_at::timestamptz < ?)""",
-                    (tenant, str(query.before), *args[1:]),
+                    (tenant, read_cursor(query.before, scope), *args[1:]),
                 ).fetchone()
                 if cursor is None:
                     raise AccessDenied
@@ -135,7 +146,9 @@ def tenant_timeline(
     fields = ("id", "actor_id", "event", "target", "occurred_at", "request_id")
     return {
         "events": [dict(zip(fields, row, strict=True)) for row in rows[: query.limit]],
-        "next_before": rows[query.limit - 1][0] if len(rows) > query.limit else None,
+        "next_before": issue_cursor(rows[query.limit - 1][0], scope)
+        if len(rows) > query.limit
+        else None,
     }
 
 
@@ -172,13 +185,13 @@ class CredentialAuditQuery:
     correlation_id: str | None = None
     start: datetime | None = None
     end: datetime | None = None
-    before: UUID | None = None
+    before: str | None = None
     limit: int = 25
 
 
 def credential_timeline(
     service: Secrets, integration_id: UUID, query: CredentialAuditQuery
-) -> tuple[list[SecretAccessEvent], UUID | None]:
+) -> tuple[list[SecretAccessEvent], str | None]:
     """Read integration credential evidence under current product and secret-audit authority."""
     if service.repository.initializes_sqlite_schema:
         raise AccessDenied
@@ -200,7 +213,17 @@ def credential_timeline(
             query.start,
             query.end,
         )
-        before = str(query.before) if query.before else None
+        scope = (
+            "credential-audit",
+            str(context.tenant_id),
+            context.product_id,
+            str(integration_id),
+            context.actor_id,
+            "SECRET_AUDIT",
+            "sequence:desc",
+            *filters,
+        )
+        before = read_cursor(query.before, scope) if query.before is not None else None
         with service.repository._connection() as db:
             rows = db.execute(
                 CREDENTIAL_AUDIT_SQL,
@@ -216,4 +239,4 @@ def credential_timeline(
                 ),
             ).fetchall()
         events = [SecretAccessEvent.model_validate(row[0]) for row in rows[: query.limit]]
-        return events, events[-1].id if len(rows) > query.limit else None
+        return events, issue_cursor(events[-1].id, scope) if len(rows) > query.limit else None

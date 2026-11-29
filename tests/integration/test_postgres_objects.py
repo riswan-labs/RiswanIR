@@ -37,7 +37,7 @@ def postgres_pool():
         migrate(owner)
         assert owner.execute(
             "SELECT version FROM riswan_data.schema_migrations ORDER BY version"
-        ).fetchall() == [(version,) for version in range(1, 20)]
+        ).fetchall() == [(version,) for version in range(1, 21)]
     with pool_module.ConnectionPool(
         connection + " user=riswan_runtime",
         min_size=1,
@@ -1065,9 +1065,9 @@ def test_postgres_identity_runtime_privileges(postgres_pool, postgres_identity_p
     with pytest.raises(ProtectionDenied):
         PostgresIdentityRepository(postgres_pool)
     with postgres_identity_pool.connection() as db:
+        assert db.execute("SELECT * FROM riswan_auth.authentication_events").fetchall() == []
         for statement in (
             "SELECT * FROM riswan_data.investigations",
-            "SELECT * FROM riswan_auth.authentication_events",
             "DELETE FROM riswan_auth.authentication_events",
             "UPDATE riswan_auth.identity_provider_links SET identity_id = 'replacement'",
         ):
@@ -2536,7 +2536,7 @@ def test_authenticated_postgres_collection_handoff(
                         workload_id=UUID(workload), correlation_id=correlation, limit=1
                     ),
                 )
-                assert len(history) == 1 and cursor == history[0].id
+                assert len(history) == 1 and cursor
                 earlier, _ = credential_timeline(
                     service,
                     entry.integration_id,
@@ -2545,11 +2545,12 @@ def test_authenticated_postgres_collection_handoff(
                     ),
                 )
                 assert earlier and all(event.correlation_id == correlation for event in earlier)
-                assert credential_timeline(
-                    service,
-                    entry.integration_id,
-                    CredentialAuditQuery(workload_id=uuid4(), before=cursor),
-                ) == ([], None)
+                with pytest.raises(AccessDenied):
+                    credential_timeline(
+                        service,
+                        entry.integration_id,
+                        CredentialAuditQuery(workload_id=uuid4(), before=cursor),
+                    )
                 issued, _ = credential_timeline(
                     service,
                     entry.integration_id,
@@ -2566,21 +2567,23 @@ def test_authenticated_postgres_collection_handoff(
                     ),
                 ) == ([], None)
             with bind_context(replace(context, product_id="other")):
-                assert credential_timeline(
-                    service,
-                    entry.integration_id,
-                    CredentialAuditQuery(correlation_id=correlation, before=cursor),
-                ) == ([], None)
+                with pytest.raises(AccessDenied):
+                    credential_timeline(
+                        service,
+                        entry.integration_id,
+                        CredentialAuditQuery(correlation_id=correlation, before=cursor),
+                    )
         foreign = app.service.authenticate("audit", cookie=bob.split("=", 1)[1])
         with bind_principal(foreign):
             context = service.tenancy.context_for(foreign, UUID(other), "ir", "audit")
             assert context is not None
             with bind_context(context):
-                assert credential_timeline(
-                    service,
-                    entry.integration_id,
-                    CredentialAuditQuery(correlation_id=correlation, before=cursor),
-                ) == ([], None)
+                with pytest.raises(AccessDenied):
+                    credential_timeline(
+                        service,
+                        entry.integration_id,
+                        CredentialAuditQuery(correlation_id=correlation, before=cursor),
+                    )
         with (
             bind_principal(worker),
             bind_context(
@@ -2714,7 +2717,7 @@ def test_postgres_tenant_audit_requires_current_scoped_permission(
     assert status == 200
     (first,) = page["events"]
     assert first["event"] == "platform.tenancy.organization_updated"
-    assert page["next_before"] == first["id"]
+    assert page["next_before"].startswith("v1.")
     assert send(route, query="before=" + page["next_before"])[1]["events"][0]["event"] == (
         "platform.tenancy.organization_created"
     )
@@ -2735,7 +2738,7 @@ def test_postgres_tenant_audit_requires_current_scoped_permission(
     assert send(route, query="limit=0")[0] == 400
     assert send(route, query="limit=1&limit=2")[0] == 400
     assert send(route, cookie=bob)[0] == 404
-    assert send(foreign_path, query="before=" + first["id"], cookie=bob)[0] == 404
+    assert send(foreign_path, query="before=" + page["next_before"], cookie=bob)[0] == 404
     _, identity = send("/v1/identity/me", cookie=bob)
     _, invitation = send(
         path + "/invitations",
