@@ -48,3 +48,23 @@ def test_postgres_audit_services_reject_workstation_storage():
         tenant_timeline(
             SimpleNamespace(authorization=repository), None, uuid4(), "audit", TenantAuditQuery()
         )
+
+
+def test_signed_audit_cursor_rejects_changed_scope_and_tampering():
+    from riswan_app.audit_cursor import issue_cursor, read_cursor
+
+    scope = ("tenant", "ir", "actor", "resource", "success", datetime(2026, 1, 1, tzinfo=UTC))
+    key = uuid4()
+    cursor = issue_cursor(key, scope)
+    assert read_cursor(cursor, scope) == str(key)
+    for location in range(len(scope)):
+        changed = (*scope[:location], "different", *scope[location + 1 :])
+        with pytest.raises(AccessDenied):
+            read_cursor(cursor, changed)
+    for invalid in (
+        cursor.replace("v1.", "v2.", 1),
+        cursor[:-1] + ("0" if cursor[-1] != "0" else "1"),
+        str(key),
+    ):
+        with pytest.raises(AccessDenied):
+            read_cursor(invalid, scope)

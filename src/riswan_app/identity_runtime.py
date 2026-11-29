@@ -81,6 +81,8 @@ def compose_identity(
         raise ValueError(
             "PostgreSQL control requires PostgreSQL identity and excludes legacy controls."
         )
+    if postgres_identity_audit_pool is not None and postgres_identity_pool is None:
+        raise ValueError("PostgreSQL identity audit requires PostgreSQL identity storage.")
     if postgres_identity_pool is not None:
         if identity_db is not None or postgres_case_pool is None:
             raise ValueError(

@@ -2187,6 +2187,7 @@ def test_postgres_collection_checkpoint_and_evidence_commit_together(
         "registration_rollback",
         "binding_audit_outage",
         "control_after_registration",
+        "control_commit_ack_lost",
         "ambiguous",
         "expired",
         "ordered_disable",
@@ -2207,6 +2208,7 @@ def test_authenticated_postgres_collection_handoff(
     record_property,
     outcome,
 ):
+    from contextlib import contextmanager
     from dataclasses import replace
     from datetime import UTC, datetime, timedelta
     from threading import Event
@@ -2428,10 +2430,29 @@ def test_authenticated_postgres_collection_handoff(
         register(registration)
         raise psycopg.OperationalError("fixture control failure after product commit")
 
+    committed_registration = False
+    control_transaction = repository.transaction
+
+    def note_registration(registration):
+        nonlocal committed_registration
+        result = register(registration)
+        committed_registration = True
+        return result
+
+    @contextmanager
+    def lose_commit_ack():
+        with control_transaction():
+            yield
+        if committed_registration:
+            raise psycopg.OperationalError("fixture lost control commit acknowledgment")
+
     with monkeypatch.context() as run_patches:
         try:
             if outcome == "outage_before":
                 run_patches.setattr(postgres_pool, "connection", offline)
+            if outcome == "control_commit_ack_lost":
+                run_patches.setattr(collection._repository, "register", note_registration)
+                run_patches.setattr(repository, "transaction", lose_commit_ack)
             if outcome == "control_after_registration":
                 run_patches.setattr(collection._repository, "register", fail_after_registration)
             if outcome == "binding_audit_outage":
@@ -2464,6 +2485,7 @@ def test_authenticated_postgres_collection_handoff(
                         "registration_rollback",
                         "binding_audit_outage",
                         "control_after_registration",
+                        "control_commit_ack_lost",
                         "ambiguous",
                         "expired",
                         "write_failure",
@@ -2661,6 +2683,22 @@ def test_authenticated_postgres_collection_handoff(
             )
             assert len(receipts) == 1 and receipts[0]["received"] == 1
             assert credential_canary not in str(receipts)
+            with monkeypatch.context() as failure:
+                failure.setattr(postgres_pool, "connection", offline)
+                from psycopg_pool import PoolClosed
+
+                with pytest.raises(PoolClosed):
+                    collection.receipt_history(entry.integration_id, ReceiptQuery())
+            repeated, _ = collection.receipt_history(
+                entry.integration_id,
+                ReceiptQuery(outcome="success", request_id=request_id, correlation_id=correlation),
+            )
+            assert repeated == receipts
+        with postgres_pool.connection() as db:
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                db.execute("UPDATE riswan_data.collection_integrations SET enabled=false")
+            with pytest.raises(psycopg.errors.InsufficientPrivilege), db.transaction():
+                db.execute("SELECT * FROM riswan_data.collection_lifecycle_audit")
         lifecycle = f"/v1/integrations/{entry.integration_id}/lifecycle"
 
         def change(enabled, cookie=alice):
@@ -2720,23 +2758,29 @@ def test_authenticated_postgres_collection_handoff(
         assert request(authorization="Bearer test-workload-token", tenant=tenant)[0] == 204
         assert client.lookup_events.call_args.kwargs["StartTime"] == first_start
         assert len(send("/v1/investigations", tenant=tenant)[1]) == 1
-    if outcome in {"registration_rollback", "binding_audit_outage", "control_after_registration"}:
+    if outcome in {
+        "registration_rollback",
+        "binding_audit_outage",
+        "control_after_registration",
+        "control_commit_ack_lost",
+    }:
         assert not leases
         client.lookup_events.assert_not_called()
         with psycopg.connect("host=127.0.0.1 dbname=riswan user=postgres") as admin:
+            control_rows = int(outcome == "control_commit_ack_lost")
             scope = (UUID(tenant), entry.integration_id)
             assert admin.execute(
                 """SELECT count(*) FROM riswan_control.credential_bindings
                 WHERE tenant_id = %s AND integration_id = %s""",
                 (tenant, str(entry.integration_id)),
-            ).fetchone() == (0,)
+            ).fetchone() == (control_rows,)
             assert admin.execute(
                 """SELECT count(*) FROM riswan_control.secret_access_events
                 WHERE tenant_id = %s AND secret_id = %s
                 AND event::jsonb->>'action' = 'credential.binding.created'""",
                 (tenant, str(entry.integration_id)),
-            ).fetchone() == (0,)
-            product_rows = int(outcome == "control_after_registration")
+            ).fetchone() == (control_rows,)
+            product_rows = int(outcome in {"control_after_registration", "control_commit_ack_lost"})
             assert admin.execute(
                 """SELECT count(*) FROM riswan_data.collection_registration_audit
                 WHERE tenant_id = %s AND integration_id = %s""",
@@ -2755,6 +2799,12 @@ def test_authenticated_postgres_collection_handoff(
                 """SELECT count(*) FROM riswan_data.collection_registration_audit
                 WHERE tenant_id = %s AND integration_id = %s""",
                 scope,
+            ).fetchone() == (1,)
+            assert admin.execute(
+                """SELECT count(*) FROM riswan_control.secret_access_events
+                WHERE tenant_id = %s AND secret_id = %s
+                AND event::jsonb->>'action' = 'credential.binding.created'""",
+                (tenant, str(entry.integration_id)),
             ).fetchone() == (1,)
     assert not list(tmp_path.glob("*.sqlite3"))
 
